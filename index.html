@@ -1,0 +1,715 @@
+
+        const IS_FIREBASE_CONFIGURED =
+            FIREBASE_CONFIG.apiKey && !FIREBASE_CONFIG.apiKey.startsWith("PUT_YOUR_");
+
+        // Storage keys (ใช้เก็บ session เฉพาะเครื่อง + fallback กรณีไม่ได้ต่อ Firebase)
+        const STORAGE_KEY_CONTESTANTS = 'xmas_app_contestants_v5';
+        const STORAGE_KEY_VOTES = 'xmas_app_votes_v5';
+        const STORAGE_KEY_ADMIN_ACCOUNTS = 'xmas_app_admin_accounts_v5';
+        const STORAGE_KEY_SESSION = 'xmas_app_session_v5';
+        const STORAGE_KEY_LOGIN_GUARD = 'xmas_app_admin_guard_v5';
+
+        const MAX_ADMIN_ACCOUNTS = 3;
+        const ADMIN_SALT = 'Xmas2026!PrivateVote#Salt';
+
+        // SHA-256 hash จริงของทั้ง 3 แอดมิน
+        const DEFAULT_ADMIN_ACCOUNTS = {
+            admin_1: { label: 'Admin #1', hash: 'e2d079e63fa9a0a6c63bbc1db4be57cd63950f2c65144bc1add1136b7a5a6c7e' },
+            admin_2: { label: 'Admin #2', hash: '42c684886e31c582401e90bdf97738e9bf50c4cf4bbaae206efb2a98f49ce023' },
+            admin_3: { label: 'Admin #3', hash: '0eb5be8ba1f99679b706706f730113a2f3b58cd362102aa82371fecd0b851650' }
+        };
+
+        const DEFAULT_CONTESTANTS = [
+            { id: 'c1', name: 'ผู้เข้าประกวดคนที่ 1 (แก้ไขชื่อ)', outfit: 'ธีมซานต้าสายแฟฯ', emoji: '🎅', image: null },
+            { id: 'c2', name: 'ผู้เข้าประกวดคนที่ 2 (แก้ไขชื่อ)', outfit: 'ธีมกวางเรนเดียร์สุดคิ้วท์', emoji: '🦌', image: null },
+            { id: 'c3', name: 'ผู้เข้าประกวดคนที่ 3 (แก้ไขชื่อ)', outfit: 'ธีมต้นคริสต์มาสเดินได้', emoji: '🎄', image: null },
+            { id: 'c4', name: 'ผู้เข้าประกวดคนที่ 4 (แก้ไขชื่อ)', outfit: 'ธีมเอลฟ์น้อยจอมซน', emoji: '🧝', image: null }
+        ];
+
+        let db = null;
+        let useCloud = false;
+        let contestants = [];
+        let votesMap = {};
+        let adminAccounts = {};
+        let session = null;
+        let uploadedImageData = null;
+        let confirmCallback = null;
+
+        async function hashSecret(secret) {
+            const data = new TextEncoder().encode(`${ADMIN_SALT}:${secret}`);
+            const digest = await crypto.subtle.digest('SHA-256', data);
+            return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+        }
+
+        function normalizeNick(name) {
+            return String(name || '').trim().toLowerCase();
+        }
+
+        function getVoteCount(contestantId) {
+            return Object.values(votesMap).filter(v => v.contestantId === contestantId).length;
+        }
+
+        function getTotalVotes() {
+            const validIds = new Set(contestants.map(c => c.id));
+            return Object.values(votesMap).filter(v => validIds.has(v.contestantId)).length;
+        }
+
+        function updateSyncBadges() {
+            const authBadge = document.getElementById('syncBadgeAuth');
+            const userBadge = document.getElementById('syncBadgeUser');
+            const adminBadge = document.getElementById('syncBadgeAdmin');
+
+            if (useCloud) {
+                authBadge.className = 'text-[11px] mt-1.5 inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-medium';
+                authBadge.textContent = '🟢 ออนไลน์: คะแนนซิงก์รวมทุกเครื่องแบบ Real-time';
+                userBadge.textContent = '🟢 เชื่อมต่อฐานข้อมูลกลางแล้ว (คะแนนรวมทุกเครื่อง)';
+                adminBadge.textContent = '🟢 ซิงก์ออนไลน์กับทุกเครื่องผ่าน Firebase Firestore';
+            } else {
+                authBadge.className = 'text-[11px] mt-1.5 inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 font-medium';
+                authBadge.textContent = '🟡 โหมดทดสอบในเครื่อง (ใส่ Firebase Config เพื่อซิงก์ทุกเครื่อง)';
+                userBadge.textContent = '🟡 โหมดทดสอบในเครื่อง (Local)';
+                adminBadge.textContent = '🟡 โหมดทดสอบในเครื่อง (กรุณาใส่ FIREBASE_CONFIG เพื่อใช้งานร่วมกัน)';
+            }
+        }
+
+        // โหลดจาก localStorage
+        function loadLocalFallback() {
+            try {
+                const rawContestants = localStorage.getItem(STORAGE_KEY_CONTESTANTS);
+                const rawVotes = localStorage.getItem(STORAGE_KEY_VOTES);
+                const rawAdmins = localStorage.getItem(STORAGE_KEY_ADMIN_ACCOUNTS);
+                contestants = rawContestants ? JSON.parse(rawContestants) : JSON.parse(JSON.stringify(DEFAULT_CONTESTANTS));
+                votesMap = rawVotes ? JSON.parse(rawVotes) : {};
+
+                const parsedAdmins = rawAdmins ? JSON.parse(rawAdmins) : {};
+                adminAccounts = {};
+                Object.keys(DEFAULT_ADMIN_ACCOUNTS).slice(0, MAX_ADMIN_ACCOUNTS).forEach(k => {
+                    adminAccounts[k] = parsedAdmins[k] && parsedAdmins[k].hash ? parsedAdmins[k] : { ...DEFAULT_ADMIN_ACCOUNTS[k] };
+                });
+            } catch {
+                contestants = JSON.parse(JSON.stringify(DEFAULT_CONTESTANTS));
+                votesMap = {};
+                adminAccounts = JSON.parse(JSON.stringify(DEFAULT_ADMIN_ACCOUNTS));
+            }
+        }
+
+        function saveSession() {
+            if (session) localStorage.setItem(STORAGE_KEY_SESSION, JSON.stringify(session));
+            else localStorage.removeItem(STORAGE_KEY_SESSION);
+        }
+
+        function saveLocalFallback() {
+            try {
+                localStorage.setItem(STORAGE_KEY_CONTESTANTS, JSON.stringify(contestants));
+                localStorage.setItem(STORAGE_KEY_VOTES, JSON.stringify(votesMap));
+                localStorage.setItem(STORAGE_KEY_ADMIN_ACCOUNTS, JSON.stringify(adminAccounts));
+            } catch {
+                showToast('พื้นที่จัดเก็บเต็ม รูปภาพอาจมีขนาดใหญ่เกินไป', '⚠️');
+            }
+        }
+
+        // เริ่มต้นเชื่อมต่อ Firebase Firestore
+        async function initApp() {
+            try {
+                const rawSession = localStorage.getItem(STORAGE_KEY_SESSION);
+                session = rawSession ? JSON.parse(rawSession) : null;
+            } catch {
+                session = null;
+            }
+
+            loadLocalFallback();
+
+            if (IS_FIREBASE_CONFIGURED && typeof firebase !== 'undefined') {
+                try {
+                    firebase.initializeApp(FIREBASE_CONFIG);
+                    db = firebase.firestore();
+                    useCloud = true;
+
+                    // Seed ค่าเริ่มต้นถ้า collection ว่าง
+                    const cSnap = await db.collection('contestants').get();
+                    if (cSnap.empty) {
+                        const batch = db.batch();
+                        DEFAULT_CONTESTANTS.forEach(c => batch.set(db.collection('contestants').doc(c.id), c));
+                        await batch.commit();
+                    }
+
+                    const aDoc = await db.collection('settings').doc('admins').get();
+                    if (!aDoc.exists) {
+                        await db.collection('settings').doc('admins').set(DEFAULT_ADMIN_ACCOUNTS);
+                    }
+
+                    // ฟังข้อมูลแบบ Real-time
+                    db.collection('contestants').onSnapshot(snap => {
+                        contestants = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+                        if (session?.role === 'user') renderUserApp();
+                        if (session?.role === 'admin') renderAdminApp();
+                    });
+
+                    db.collection('votes').onSnapshot(snap => {
+                        const nextVotes = {};
+                        snap.docs.forEach(d => { nextVotes[d.id] = d.data(); });
+                        votesMap = nextVotes;
+                        if (session?.role === 'user') renderUserApp();
+                        if (session?.role === 'admin') renderAdminApp();
+                    });
+
+                    db.collection('settings').doc('admins').onSnapshot(doc => {
+                        if (doc.exists) {
+                            const data = doc.data();
+                            const nextAdmins = {};
+                            Object.keys(DEFAULT_ADMIN_ACCOUNTS).slice(0, MAX_ADMIN_ACCOUNTS).forEach(k => {
+                                nextAdmins[k] = data[k] && data[k].hash ? data[k] : { ...DEFAULT_ADMIN_ACCOUNTS[k] };
+                            });
+                            adminAccounts = nextAdmins;
+                        }
+                    });
+                } catch (err) {
+                    console.error('Firebase init error:', err);
+                    useCloud = false;
+                    showToast('เชื่อมต่อฐานข้อมูลไม่ได้ สลับไปใช้โหมดในเครื่อง', '⚠️');
+                }
+            }
+
+            updateSyncBadges();
+            lucide.createIcons();
+            initSnowfall();
+            renderScreen();
+        }
+
+        window.onload = initApp;
+
+        // --- ROUTING ---
+        function renderScreen() {
+            document.getElementById('authScreen').classList.add('hidden');
+            document.getElementById('userApp').classList.add('hidden');
+            document.getElementById('adminApp').classList.add('hidden');
+
+            if (!session) {
+                document.getElementById('authScreen').classList.remove('hidden');
+            } else if (session.role === 'user') {
+                document.getElementById('userApp').classList.remove('hidden');
+                renderUserApp();
+            } else if (session.role === 'admin' && adminAccounts[session.slot]) {
+                document.getElementById('adminApp').classList.remove('hidden');
+                document.getElementById('activeAdminBadge').textContent = adminAccounts[session.slot].label;
+                renderAdminApp();
+            } else {
+                session = null;
+                saveSession();
+                document.getElementById('authScreen').classList.remove('hidden');
+            }
+            lucide.createIcons();
+        }
+
+        function switchAuthRole(role) {
+            const tabUser = document.getElementById('roleTabUser');
+            const tabAdmin = document.getElementById('roleTabAdmin');
+            const formUser = document.getElementById('userLoginForm');
+            const formAdmin = document.getElementById('adminLoginForm');
+            if (role === 'user') {
+                tabUser.className = 'py-2.5 px-3 rounded-xl text-sm font-semibold transition-all bg-xmasRed text-white shadow flex items-center justify-center gap-1.5';
+                tabAdmin.className = 'py-2.5 px-3 rounded-xl text-sm font-semibold transition-all text-gray-600 hover:bg-white/60 flex items-center justify-center gap-1.5';
+                formUser.classList.remove('hidden'); formAdmin.classList.add('hidden');
+            } else {
+                tabAdmin.className = 'py-2.5 px-3 rounded-xl text-sm font-semibold transition-all bg-xmasGreen text-white shadow flex items-center justify-center gap-1.5';
+                tabUser.className = 'py-2.5 px-3 rounded-xl text-sm font-semibold transition-all text-gray-600 hover:bg-white/60 flex items-center justify-center gap-1.5';
+                formAdmin.classList.remove('hidden'); formUser.classList.add('hidden');
+            }
+        }
+
+        function handleUserLogin(e) {
+            e.preventDefault();
+            const nick = document.getElementById('userNicknameInput').value.trim();
+            if (!nick) return showToast('กรุณากรอกชื่อเล่นก่อนเข้าสู่ระบบครับ', '⚠️');
+            session = { role: 'user', nickname: nick };
+            saveSession();
+            document.getElementById('userNicknameInput').value = '';
+            renderScreen();
+            showToast(`สวัสดีคุณ ${nick}! ยินดีต้อนรับสู่หน้าโหวต`, '🎅');
+        }
+
+        function getGuardState() {
+            try { return JSON.parse(localStorage.getItem(STORAGE_KEY_LOGIN_GUARD)) || { fails: 0, lockedUntil: 0 }; }
+            catch { return { fails: 0, lockedUntil: 0 }; }
+        }
+
+        async function handleAdminLogin(e) {
+            e.preventDefault();
+            const guard = getGuardState();
+            const now = Date.now();
+            const lockEl = document.getElementById('adminLockoutMsg');
+
+            if (guard.lockedUntil > now) {
+                lockEl.textContent = `ลองผิดหลายครั้ง กรุณารอ ${Math.ceil((guard.lockedUntil - now) / 1000)} วินาที`;
+                lockEl.classList.remove('hidden');
+                return;
+            }
+
+            const slot = document.getElementById('adminSlotSelect').value;
+            const pin = document.getElementById('adminPinInput').value;
+            const account = adminAccounts[slot];
+            if (!account) return showToast('สิทธิ์แอดมินจำกัดสูงสุด 3 คนเท่านั้น', '❌');
+
+            if (await hashSecret(pin) !== account.hash) {
+                guard.fails += 1;
+                if (guard.fails >= 5) { guard.lockedUntil = now + 60_000; guard.fails = 0; }
+                localStorage.setItem(STORAGE_KEY_LOGIN_GUARD, JSON.stringify(guard));
+                lockEl.textContent = guard.lockedUntil > now ? 'ลองผิดเกิน 5 ครั้ง ล็อกชั่วคราว 60 วินาที' : 'รหัสผ่านไม่ถูกต้อง';
+                lockEl.classList.remove('hidden');
+                return showToast('รหัสผ่านผู้ดูแลไม่ถูกต้อง', '❌');
+            }
+
+            localStorage.removeItem(STORAGE_KEY_LOGIN_GUARD);
+            lockEl.classList.add('hidden');
+            session = { role: 'admin', slot };
+            saveSession();
+            document.getElementById('adminPinInput').value = '';
+            renderScreen();
+            showToast(`เข้าสู่ระบบ ${account.label} เรียบร้อยแล้ว`, '🛡️');
+        }
+
+        function logout() {
+            session = null;
+            saveSession();
+            renderScreen();
+            showToast('ออกจากระบบเรียบร้อยแล้ว', '👋');
+        }
+
+        // --- USER VOTING ---
+        function renderUserApp() {
+            const total = getTotalVotes();
+            const nick = session.nickname;
+            const nickKey = normalizeNick(nick);
+            const myVoteRecord = votesMap[nickKey];
+            const myVoteId = myVoteRecord && contestants.some(c => c.id === myVoteRecord.contestantId) ? myVoteRecord.contestantId : null;
+            const votedContestant = myVoteId ? contestants.find(c => c.id === myVoteId) : null;
+
+            document.getElementById('userTotalVotesBadge').textContent = `รวม ${total} โหวต`;
+            document.getElementById('userContestantCount').textContent = `ทั้งหมด ${contestants.length} คน`;
+
+            const iconEl = document.getElementById('userStatusIcon');
+            const titleEl = document.getElementById('userStatusTitle');
+            const subEl = document.getElementById('userStatusSub');
+            const cancelBtn = document.getElementById('userBannerCancelBtn');
+
+            if (votedContestant) {
+                iconEl.textContent = '✅';
+                titleEl.innerHTML = `คุณ <span class="text-xmasGoldLight">${escapeHtml(nick)}</span> โหวตให้ <span class="text-amber-300 underline decoration-amber-400/70 underline-offset-2">${escapeHtml(votedContestant.emoji || '🎅')} ${escapeHtml(votedContestant.name)}</span>`;
+                subEl.textContent = 'ใช้สิทธิ์ครบ 1/1 แล้ว สามารถกด "เปลี่ยนมาโหวตคนนี้" หรือยกเลิกโหวตได้';
+                cancelBtn.classList.remove('hidden');
+            } else {
+                iconEl.textContent = '🎟️';
+                titleEl.innerHTML = `สวัสดีคุณ <span class="text-xmasGoldLight">${escapeHtml(nick)}</span>! คุณยังไม่ได้ใช้สิทธิ์โหวต`;
+                subEl.textContent = 'เลือกโหวตผู้เข้าประกวดที่แต่งตัวปังที่สุดได้ 1 คน';
+                cancelBtn.classList.add('hidden');
+            }
+
+            const grid = document.getElementById('userContestantsGrid');
+            if (contestants.length === 0) {
+                grid.innerHTML = `<div class="col-span-full text-center py-10 text-gray-500">ยังไม่มีรายชื่อผู้เข้าประกวดในขณะนี้</div>`;
+                return;
+            }
+
+            grid.innerHTML = contestants.map(c => {
+                const votes = getVoteCount(c.id);
+                const percent = total > 0 ? Math.round((votes / total) * 100) : 0;
+                const isVoted = myVoteId === c.id;
+                const avatarHtml = c.image
+                    ? `<img src="${c.image}" alt="${escapeHtml(c.name)}" class="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl object-cover border-2 border-xmasGoldLight/70 shadow-sm shrink-0">`
+                    : `<div class="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-gradient-to-br from-red-50 to-amber-50 border-2 border-xmasGoldLight/50 flex items-center justify-center text-3xl sm:text-4xl shadow-inner shrink-0">${c.emoji || '🎅'}</div>`;
+
+                let btnHtml = isVoted
+                    ? `<button disabled class="flex-1 py-2.5 px-3 rounded-xl bg-xmasGold text-white font-bold text-sm shadow cursor-default">✅ โหวตแล้ว</button>
+                       <button onclick="cancelUserVote()" class="py-2.5 px-4 rounded-xl bg-white hover:bg-red-50 text-red-600 border border-red-200 font-semibold text-sm transition-colors">ยกเลิกโหวต</button>`
+                    : (myVoteId
+                        ? `<button onclick="castUserVote('${c.id}')" class="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-xmasGreen to-xmasGreenLight hover:brightness-110 text-white font-semibold text-sm shadow transition-all active:scale-[0.98]">🔄 เปลี่ยนมาโหวตคนนี้</button>`
+                        : `<button onclick="castUserVote('${c.id}')" class="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-xmasRed to-xmasRedLight hover:brightness-110 text-white font-bold text-sm shadow transition-all active:scale-[0.98]">🎁 โหวตคนนี้</button>`);
+
+                return `
+                    <article class="contestant-card ${isVoted ? 'voted' : ''} flex flex-col justify-between gap-4 p-4 sm:p-5 rounded-2xl bg-white border-2 border-gray-200 shadow-sm hover:shadow-md transition-all">
+                        <div class="flex items-center gap-4">${avatarHtml}
+                            <div class="flex-1 min-w-0">
+                                <h3 class="font-bold text-gray-800 text-base sm:text-lg truncate">${escapeHtml(c.name)}</h3>
+                                <p class="text-sm text-xmasGreen/90 font-medium truncate mt-0.5">${escapeHtml(c.outfit || 'ธีมคริสต์มาส')}</p>
+                            </div>
+                        </div>
+                        <div>
+                            <div class="flex justify-between text-xs font-semibold mb-1.5">
+                                <span class="${isVoted ? 'text-xmasGold' : 'text-xmasGreen'}">${votes} โหวต</span>
+                                <span class="text-gray-500">${percent}%</span>
+                            </div>
+                            <div class="w-full h-2.5 bg-gray-200/80 rounded-full overflow-hidden">
+                                <div class="progress-bar-fill h-full rounded-full ${isVoted ? 'bg-gradient-to-r from-xmasGold to-xmasGoldLight' : 'bg-gradient-to-r from-xmasRed to-xmasRedLight'}" style="width: ${percent}%"></div>
+                            </div>
+                        </div>
+                        <div class="flex items-center gap-2 pt-1">${btnHtml}</div>
+                    </article>`;
+            }).join('');
+        }
+
+        async function castUserVote(contestantId) {
+            if (!session || session.role !== 'user') return;
+            const target = contestants.find(c => c.id === contestantId);
+            if (!target) return;
+
+            const nickKey = normalizeNick(session.nickname);
+            const isChange = Boolean(votesMap[nickKey]);
+            const record = {
+                nickname: session.nickname,
+                contestantId,
+                updatedAt: new Date().toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' })
+            };
+
+            if (useCloud) {
+                try {
+                    await db.collection('votes').doc(nickKey).set(record);
+                } catch (e) {
+                    return showToast('ส่งโหวตไม่สำเร็จ กรุณาลองใหม่', '❌');
+                }
+            } else {
+                votesMap[nickKey] = record;
+                saveLocalFallback();
+                renderUserApp();
+            }
+            fireConfetti();
+            showToast(isChange ? `เปลี่ยนมาโหวตให้ "${target.name}" แล้ว!` : `โหวตให้ "${target.name}" เรียบร้อยแล้ว!`, '🎉');
+        }
+
+        async function cancelUserVote() {
+            if (!session || session.role !== 'user') return;
+            const nickKey = normalizeNick(session.nickname);
+            if (!votesMap[nickKey]) return;
+
+            if (useCloud) {
+                try {
+                    await db.collection('votes').doc(nickKey).delete();
+                } catch {
+                    return showToast('ยกเลิกไม่สำเร็จ กรุณาลองใหม่', '❌');
+                }
+            } else {
+                delete votesMap[nickKey];
+                saveLocalFallback();
+                renderUserApp();
+            }
+            showToast('ยกเลิกโหวตเรียบร้อยแล้ว สามารถเลือกใหม่ได้ครับ', '↩️');
+        }
+
+        // --- ADMIN DASHBOARD ---
+        function switchAdminTab(tab) {
+            const panels = {
+                contestants: document.getElementById('adminPanelContestants'),
+                voters: document.getElementById('adminPanelVoters'),
+                settings: document.getElementById('adminPanelSettings')
+            };
+            const tabs = {
+                contestants: document.getElementById('adminTabContestants'),
+                voters: document.getElementById('adminTabVoters'),
+                settings: document.getElementById('adminTabSettings')
+            };
+            Object.keys(panels).forEach(key => {
+                if (key === tab) {
+                    panels[key].classList.remove('hidden');
+                    tabs[key].className = 'flex-1 sm:flex-none flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold transition-all bg-xmasGreen text-white shadow';
+                } else {
+                    panels[key].classList.add('hidden');
+                    tabs[key].className = 'flex-1 sm:flex-none flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold transition-all text-white/80 hover:bg-white/10';
+                }
+            });
+            renderAdminApp();
+        }
+
+        function renderAdminApp() {
+            const total = getTotalVotes();
+            const sorted = [...contestants].map(c => ({ ...c, count: getVoteCount(c.id) })).sort((a, b) => b.count - a.count);
+            const leader = sorted.length > 0 && sorted[0].count > 0 ? `${sorted[0].emoji} ${sorted[0].name} (${sorted[0].count})` : 'ยังไม่มีคะแนน';
+
+            document.getElementById('adminStatContestants').textContent = `${contestants.length} คน`;
+            document.getElementById('adminStatVotes').textContent = `${total} เสียง`;
+            document.getElementById('adminStatLeader').textContent = leader;
+            document.getElementById('adminManageCountBadge').textContent = `${contestants.length} คน`;
+
+            const listEl = document.getElementById('adminContestantsList');
+            listEl.innerHTML = contestants.length === 0
+                ? `<p class="text-center text-gray-400 py-8">ยังไม่มีรายชื่อผู้เข้าประกวด</p>`
+                : contestants.map(c => `
+                    <div class="flex items-center gap-3 p-3.5 rounded-2xl bg-white border border-gray-200 shadow-sm">
+                        ${c.image ? `<img src="${c.image}" class="w-12 h-12 rounded-xl object-cover border border-gray-200 shrink-0">`
+                                  : `<div class="w-12 h-12 rounded-xl bg-amber-50 border border-amber-200 flex items-center justify-center text-2xl shrink-0">${c.emoji || '🎅'}</div>`}
+                        <div class="flex-1 min-w-0">
+                            <div class="font-bold text-gray-800 truncate">${escapeHtml(c.name)}</div>
+                            <div class="text-xs text-gray-500 truncate">${escapeHtml(c.outfit || '')} • <span class="text-xmasGold font-semibold">${getVoteCount(c.id)} โหวต</span></div>
+                        </div>
+                        <div class="flex items-center gap-1.5 shrink-0">
+                            <button onclick="editContestant('${c.id}')" class="p-2 rounded-xl bg-amber-50 hover:bg-amber-100 text-xmasGold border border-amber-200 transition-colors" title="แก้ไข"><i data-lucide="pencil" class="w-4 h-4"></i></button>
+                            <button onclick="deleteContestant('${c.id}')" class="p-2 rounded-xl bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 transition-colors" title="ลบ"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
+                        </div>
+                    </div>`).join('');
+
+            document.getElementById('adminRankingList').innerHTML = sorted.map((c, idx) => {
+                const pct = total > 0 ? Math.round((c.count / total) * 100) : 0;
+                const isTop = idx === 0 && c.count > 0;
+                return `
+                    <div class="p-3.5 rounded-2xl ${isTop ? 'bg-amber-50 border-2 border-xmasGoldLight' : 'bg-white border border-gray-200'}">
+                        <div class="flex items-center justify-between text-sm font-bold mb-1.5">
+                            <span class="truncate pr-2">${isTop ? '👑' : `#${idx + 1}`} ${escapeHtml(c.emoji || '🎅')} ${escapeHtml(c.name)}</span>
+                            <span class="text-xmasRed shrink-0">${c.count} เสียง (${pct}%)</span>
+                        </div>
+                        <div class="w-full h-2.5 bg-gray-200 rounded-full overflow-hidden">
+                            <div class="progress-bar-fill h-full rounded-full ${isTop ? 'bg-xmasGold' : 'bg-xmasGreen'}" style="width: ${pct}%"></div>
+                        </div>
+                    </div>`;
+            }).join('');
+
+            const tbody = document.getElementById('adminVotersTableBody');
+            const voterEntries = Object.values(votesMap).filter(v => contestants.some(c => c.id === v.contestantId));
+            tbody.innerHTML = voterEntries.length === 0
+                ? `<tr><td colspan="3" class="px-4 py-8 text-center text-gray-400">ยังไม่มีผู้ลงคะแนนโหวต</td></tr>`
+                : voterEntries.map((v, i) => {
+                    const target = contestants.find(c => c.id === v.contestantId);
+                    return `<tr class="hover:bg-amber-50/40"><td class="px-4 py-3 text-gray-400">${i + 1}</td><td class="px-4 py-3 font-semibold text-gray-800">${escapeHtml(v.nickname)}</td><td class="px-4 py-3 text-xmasGreen font-medium">${escapeHtml(target.emoji || '')} ${escapeHtml(target.name)}</td></tr>`;
+                }).join('');
+
+            lucide.createIcons();
+        }
+
+        document.getElementById('inputImage').addEventListener('change', function (e) {
+            const file = e.target.files[0];
+            const status = document.getElementById('imageStatus');
+            if (!file) { uploadedImageData = null; status.textContent = ''; return; }
+            const reader = new FileReader();
+            reader.onload = ev => {
+                const img = new Image();
+                img.onload = () => {
+                    const canvas = document.createElement('canvas');
+                    const max = 240;
+                    let w = img.width, h = img.height;
+                    if (w > h) { if (w > max) { h *= max / w; w = max; } }
+                    else { if (h > max) { w *= max / h; h = max; } }
+                    canvas.width = w; canvas.height = h;
+                    canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+                    uploadedImageData = canvas.toDataURL('image/jpeg', 0.82);
+                    status.textContent = '✓ เลือกรูปภาพเรียบร้อยแล้ว';
+                    status.className = 'text-[11px] text-green-600 mt-1 font-medium';
+                };
+                img.src = ev.target.result;
+            };
+            reader.readAsDataURL(file);
+        });
+
+        async function saveContestant() {
+            const id = document.getElementById('editContestantId').value;
+            const name = document.getElementById('inputName').value.trim();
+            const outfit = document.getElementById('inputOutfit').value.trim() || 'ธีมคริสต์มาส';
+            const emoji = document.getElementById('inputEmoji').value;
+            if (!name) return showToast('กรุณากรอกชื่อผู้เข้าประกวดครับ', '⚠️');
+
+            if (useCloud) {
+                try {
+                    if (id) {
+                        const patch = { name, outfit, emoji };
+                        if (uploadedImageData) patch.image = uploadedImageData;
+                        await db.collection('contestants').doc(id).update(patch);
+                    } else {
+                        const newId = 'c_' + Date.now();
+                        await db.collection('contestants').doc(newId).set({ name, outfit, emoji, image: uploadedImageData || null });
+                    }
+                } catch {
+                    return showToast('บันทึกข้อมูลไม่สำเร็จ', '❌');
+                }
+            } else {
+                if (id) {
+                    const target = contestants.find(c => c.id === id);
+                    if (target) { target.name = name; target.outfit = outfit; target.emoji = emoji; if (uploadedImageData) target.image = uploadedImageData; }
+                } else {
+                    contestants.push({ id: 'c_' + Date.now(), name, outfit, emoji, image: uploadedImageData || null });
+                }
+                saveLocalFallback();
+                renderAdminApp();
+            }
+            showToast(id ? 'แก้ไขข้อมูลผู้เข้าประกวดแล้ว' : 'เพิ่มผู้เข้าประกวดใหม่แล้ว', '✅');
+            resetContestantForm();
+        }
+
+        function editContestant(id) {
+            const c = contestants.find(item => item.id === id);
+            if (!c) return;
+            document.getElementById('editContestantId').value = c.id;
+            document.getElementById('inputName').value = c.name;
+            document.getElementById('inputOutfit').value = c.outfit || '';
+            document.getElementById('inputEmoji').value = c.emoji || '🎅';
+            uploadedImageData = null;
+            document.getElementById('inputImage').value = '';
+            document.getElementById('imageStatus').textContent = c.image ? 'มีรูปเดิมอยู่แล้ว (เลือกใหม่เพื่อเปลี่ยน)' : '';
+            document.getElementById('adminFormTitle').innerHTML = `<i data-lucide="pencil" class="w-5 h-5 text-xmasGold"></i> แก้ไขข้อมูลผู้เข้าประกวด`;
+            document.getElementById('saveContestantBtn').textContent = 'บันทึกการแก้ไข';
+            document.getElementById('cancelEditBtn').classList.remove('hidden');
+            lucide.createIcons();
+        }
+
+        function deleteContestant(id) {
+            const c = contestants.find(item => item.id === id);
+            if (!c) return;
+            showConfirmModal('ลบผู้เข้าประกวด', `ต้องการลบ "${c.name}" ออกจากรายการประกวดใช่หรือไม่?`, async () => {
+                if (useCloud) {
+                    const batch = db.batch();
+                    batch.delete(db.collection('contestants').doc(id));
+                    Object.keys(votesMap).forEach(k => {
+                        if (votesMap[k].contestantId === id) batch.delete(db.collection('votes').doc(k));
+                    });
+                    await batch.commit();
+                } else {
+                    contestants = contestants.filter(item => item.id !== id);
+                    Object.keys(votesMap).forEach(k => { if (votesMap[k].contestantId === id) delete votesMap[k]; });
+                    saveLocalFallback();
+                    renderAdminApp();
+                }
+                showToast('ลบรายชื่อเรียบร้อยแล้ว', '🗑️');
+            });
+        }
+
+        function resetContestantForm() {
+            document.getElementById('editContestantId').value = '';
+            document.getElementById('inputName').value = '';
+            document.getElementById('inputOutfit').value = '';
+            document.getElementById('inputEmoji').value = '🎅';
+            document.getElementById('inputImage').value = '';
+            document.getElementById('imageStatus').textContent = '';
+            uploadedImageData = null;
+            document.getElementById('adminFormTitle').innerHTML = `<i data-lucide="user-plus" class="w-5 h-5 text-xmasGold"></i> เพิ่มผู้เข้าประกวดใหม่`;
+            document.getElementById('saveContestantBtn').textContent = '+ เพิ่มรายชื่อ';
+            document.getElementById('cancelEditBtn').classList.add('hidden');
+            lucide.createIcons();
+        }
+
+        function generateStrongPassword() {
+            const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%^&*';
+            const arr = new Uint32Array(16);
+            crypto.getRandomValues(arr);
+            const pwd = Array.from(arr, n => chars[n % chars.length]).join('');
+            document.getElementById('newPinInput').value = pwd;
+            document.getElementById('confirmNewPinInput').value = pwd;
+            showToast('สุ่มรหัสผ่านยากให้แล้ว รีบจดเก็บไว้ก่อนบันทึก', '🔑');
+        }
+
+        async function handleChangePin(e) {
+            e.preventDefault();
+            const slot = document.getElementById('targetAdminSlot').value;
+            const cur = document.getElementById('currentPinInput').value;
+            const next = document.getElementById('newPinInput').value;
+            const confirmNext = document.getElementById('confirmNewPinInput').value;
+
+            if (!adminAccounts[slot]) return showToast('ไม่พบสิทธิ์แอดมินที่เลือก', '❌');
+            if (await hashSecret(cur) !== adminAccounts[slot].hash) return showToast('รหัสผ่านปัจจุบันของช่องนี้ไม่ถูกต้อง', '❌');
+            if (next !== confirmNext) return showToast('รหัสผ่านใหม่ทั้ง 2 ช่องไม่ตรงกัน', '⚠️');
+            if (!/(?=.*[A-Za-z])(?=.*\d)(?=.*[^A-Za-z0-9]).{10,}/.test(next)) {
+                return showToast('รหัสต้องมีอย่างน้อย 10 ตัว และมีตัวอักษร ตัวเลข และสัญลักษณ์', '⚠️');
+            }
+
+            const newHash = await hashSecret(next);
+            adminAccounts[slot].hash = newHash;
+
+            if (useCloud) {
+                await db.collection('settings').doc('admins').update({ [`${slot}.hash`]: newHash });
+            } else {
+                saveLocalFallback();
+            }
+            e.target.reset();
+            showToast(`อัปเดตรหัสผ่านของ ${adminAccounts[slot].label} แล้ว`, '🔐');
+        }
+
+        function confirmResetAllVotes() {
+            showConfirmModal('รีเซ็ตคะแนนโหวตทั้งหมด', 'ต้องการล้างคะแนนและรายชื่อผู้โหวตทั้งหมด เพื่อเริ่มโหวตใหม่ใช่หรือไม่?', async () => {
+                if (useCloud) {
+                    const snap = await db.collection('votes').get();
+                    const batch = db.batch();
+                    snap.docs.forEach(d => batch.delete(d.ref));
+                    await batch.commit();
+                } else {
+                    votesMap = {};
+                    saveLocalFallback();
+                    renderAdminApp();
+                }
+                showToast('ล้างคะแนนและสิทธิ์ผู้โหวตทั้งหมดเรียบร้อยแล้ว', '🔄');
+            });
+        }
+
+        function showConfirmModal(title, message, onConfirm) {
+            document.getElementById('confirmTitle').textContent = title;
+            document.getElementById('confirmMessage').textContent = message;
+            confirmCallback = onConfirm;
+            const m = document.getElementById('customConfirmModal');
+            m.classList.remove('hidden'); m.classList.add('flex');
+        }
+        function closeConfirmModal() {
+            const m = document.getElementById('customConfirmModal');
+            m.classList.add('hidden'); m.classList.remove('flex'); confirmCallback = null;
+        }
+        document.getElementById('confirmOkBtn').addEventListener('click', () => {
+            if (confirmCallback) confirmCallback(); closeConfirmModal();
+        });
+
+        let toastTimer = null;
+        function showToast(message, icon = '✅') {
+            const toast = document.getElementById('toast');
+            document.getElementById('toastMessage').textContent = message;
+            document.getElementById('toastIcon').textContent = icon;
+            toast.classList.remove('hidden'); toast.classList.add('flex');
+            clearTimeout(toastTimer);
+            toastTimer = setTimeout(() => { toast.classList.add('hidden'); toast.classList.remove('flex'); }, 3000);
+        }
+
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
+
+        function initSnowfall() {
+            const canvas = document.getElementById('snowCanvas');
+            const ctx = canvas.getContext('2d');
+            let width = canvas.width = window.innerWidth;
+            let height = canvas.height = window.innerHeight;
+            window.addEventListener('resize', () => { width = canvas.width = window.innerWidth; height = canvas.height = window.innerHeight; });
+            const flakes = Array.from({ length: 65 }, () => ({
+                x: Math.random() * width, y: Math.random() * height, r: Math.random() * 3 + 1.2,
+                speedY: Math.random() * 1 + 0.4, speedX: Math.random() * 0.6 - 0.3, opacity: Math.random() * 0.5 + 0.3
+            }));
+            (function draw() {
+                ctx.clearRect(0, 0, width, height);
+                flakes.forEach(f => {
+                    ctx.beginPath(); ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+                    ctx.fillStyle = `rgba(255, 255, 255, ${f.opacity})`; ctx.fill();
+                    f.y += f.speedY; f.x += f.speedX;
+                    if (f.y > height) { f.y = -5; f.x = Math.random() * width; }
+                    if (f.x > width) f.x = 0; if (f.x < 0) f.x = width;
+                });
+                requestAnimationFrame(draw);
+            })();
+        }
+
+        function fireConfetti() {
+            const canvas = document.getElementById('confettiCanvas');
+            const ctx = canvas.getContext('2d');
+            const width = canvas.width = window.innerWidth;
+            const height = canvas.height = window.innerHeight;
+            const colors = ['#FBBF24', '#DC2626', '#16A34A', '#FFFFFF', '#D97706'];
+            const pieces = Array.from({ length: 85 }, () => ({
+                x: width / 2, y: height * 0.55, vx: (Math.random() - 0.5) * 14, vy: Math.random() * -14 - 4,
+                size: Math.random() * 8 + 4, color: colors[Math.floor(Math.random() * colors.length)],
+                rotation: Math.random() * 360, vr: (Math.random() - 0.5) * 12
+            }));
+            let frame = 0;
+            (function animate() {
+                ctx.clearRect(0, 0, width, height);
+                pieces.forEach(p => {
+                    p.x += p.vx; p.y += p.vy; p.vy += 0.35; p.rotation += p.vr;
+                    ctx.save(); ctx.translate(p.x, p.y); ctx.rotate((p.rotation * Math.PI) / 180);
+                    ctx.fillStyle = p.color; ctx.fillRect(-p.size / 2, -p.size / 2, p.size, p.size * 0.6); ctx.restore();
+                });
+                frame++;
+                if (frame < 120) requestAnimationFrame(animate); else ctx.clearRect(0, 0, width, height);
+            })();
+        }
+    </script>
+</body>
+</html>
